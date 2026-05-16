@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
@@ -14,7 +14,7 @@ export default function ProtectedRoute({
   children,
   adminOnly = false,
 }: ProtectedRouteProps) {
-  const { user, profile, loading, initialized } = useAuth();
+  const { user, profile, loading, initialized, profileReady } = useAuth();
   const router = useRouter();
 
   useEffect(() => {
@@ -25,19 +25,15 @@ export default function ProtectedRoute({
       return;
     }
 
-    if (adminOnly && profile?.role !== 'admin') {
+    if (adminOnly && profileReady && profile?.role !== 'admin') {
       router.replace('/dashboard');
     }
-  }, [user, profile, initialized, adminOnly, router]);
+  }, [initialized, user, profileReady, profile?.role, adminOnly, router]);
 
-  if (!initialized || (loading && !user)) {
-    return (
-      null
-    );
-  }
+  
 
   if (!user) return null;
-  if (adminOnly && profile?.role !== 'admin') return null;
+  if (adminOnly && profileReady && profile?.role !== 'admin') return null;
 
   return <>{children}</>;
 }

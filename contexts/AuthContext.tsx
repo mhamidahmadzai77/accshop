@@ -18,6 +18,7 @@ interface AuthContextType {
   profile: Profile | null;
   loading: boolean;
   initialized: boolean;
+  profileReady: boolean;
   signIn: (email: string, password: string) => Promise<{ error: AuthError | null }>;
   signUp: (
     email: string,
@@ -49,9 +50,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState(true);
   const [initialized, setInitialized] = useState(false);
+  const [profileReady, setProfileReady] = useState(false);
 
   const mountedRef = useRef(true);
-  const refreshingRef = useRef(false);
+  const syncingRef = useRef(false);
 
   const createProfileFromAuthUser = async (authUser: User) => {
     const metadata = authUser.user_metadata ?? {};
@@ -76,7 +78,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const { data, error } = await supabase
       .from('profiles')
-      .insert(payload)
+      .upsert(payload, { onConflict: 'id' })
       .select('*')
       .single();
 
@@ -85,87 +87,72 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const syncProfile = async (authUser: User) => {
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', authUser.id)
-      .maybeSingle();
-
-    if (error) throw error;
-
-    if (data) {
-      if (mountedRef.current) setProfile(data as Profile);
-      return;
-    }
-
-    const createdProfile = await createProfileFromAuthUser(authUser);
-    if (mountedRef.current) setProfile(createdProfile);
-  };
-
-  const syncSession = async (options?: { showLoading?: boolean }) => {
-    if (refreshingRef.current) return;
-    refreshingRef.current = true;
-
-    const showLoading = options?.showLoading ?? false;
-    if (showLoading && mountedRef.current) setLoading(true);
-
     try {
-      const { data } = await supabase.auth.getSession();
-      const currentSession = data.session;
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', authUser.id)
+        .maybeSingle();
+
+      if (error) throw error;
 
       if (!mountedRef.current) return;
 
-      setSession(currentSession);
-      setUser(currentSession?.user ?? null);
-
-      if (currentSession?.user) {
-        await syncProfile(currentSession.user);
-      } else {
-        setProfile(null);
+      if (data) {
+        setProfile(data as Profile);
+        return;
       }
+
+      const createdProfile = await createProfileFromAuthUser(authUser);
+      if (mountedRef.current) setProfile(createdProfile);
     } catch (error: unknown) {
-      console.error('Error syncing auth session:', getErrorMessage(error));
+      console.error('Error syncing profile:', getErrorMessage(error));
+
       if (mountedRef.current) {
-        setUser(null);
-        setSession(null);
         setProfile(null);
       }
     } finally {
       if (mountedRef.current) {
-        setLoading(false);
-        setInitialized(true);
+        setProfileReady(true);
       }
-      refreshingRef.current = false;
+    }
+  };
+
+  const applySession = async (currentSession: Session | null) => {
+    if (!mountedRef.current) return;
+
+    setSession(currentSession);
+    setUser(currentSession?.user ?? null);
+
+    if (currentSession?.user) {
+      setProfileReady(false);
+      void syncProfile(currentSession.user);
+    } else {
+      setProfile(null);
+      setProfileReady(true);
     }
   };
 
   useEffect(() => {
     mountedRef.current = true;
 
-    void syncSession({ showLoading: true });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, currentSession) => {
-      if (!mountedRef.current) return;
-
-      setLoading(true);
-
+    const initialize = async () => {
       try {
-        setSession(currentSession);
-        setUser(currentSession?.user ?? null);
+        const {
+          data: { session: currentSession },
+        } = await supabase.auth.getSession();
 
-        if (currentSession?.user) {
-          await syncProfile(currentSession.user);
-        } else {
-          setProfile(null);
-        }
+        if (!mountedRef.current) return;
+
+        await applySession(currentSession);
       } catch (error: unknown) {
-        console.error('Error handling auth state change:', getErrorMessage(error));
+        console.error('Error initializing auth session:', getErrorMessage(error));
+
         if (mountedRef.current) {
           setUser(null);
           setSession(null);
           setProfile(null);
+          setProfileReady(true);
         }
       } finally {
         if (mountedRef.current) {
@@ -173,22 +160,55 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setInitialized(true);
         }
       }
-    });
-
-    const handleFocus = () => {
-      if (document.visibilityState === 'visible') {
-        void syncSession({ showLoading: true });
-      }
     };
 
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleFocus);
+    void initialize();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, currentSession) => {
+      if (!mountedRef.current) return;
+      if (event === 'INITIAL_SESSION') return;
+      if (syncingRef.current) return;
+
+      syncingRef.current = true;
+
+      const run = async () => {
+        try {
+          if (event === 'SIGNED_OUT') {
+            setUser(null);
+            setSession(null);
+            setProfile(null);
+            setProfileReady(true);
+            return;
+          }
+
+          setLoading(false);
+          await applySession(currentSession);
+        } catch (error: unknown) {
+          console.error('Error handling auth state change:', getErrorMessage(error));
+
+          if (mountedRef.current) {
+            setUser(null);
+            setSession(null);
+            setProfile(null);
+            setProfileReady(true);
+          }
+        } finally {
+          if (mountedRef.current) {
+            setLoading(false);
+            setInitialized(true);
+          }
+          syncingRef.current = false;
+        }
+      };
+
+      void run();
+    });
 
     return () => {
       mountedRef.current = false;
       subscription.unsubscribe();
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleFocus);
     };
   }, []);
 
@@ -226,11 +246,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = async () => {
     await supabase.auth.signOut();
+
     if (!mountedRef.current) return;
 
     setUser(null);
     setSession(null);
     setProfile(null);
+    setProfileReady(true);
     setLoading(false);
     setInitialized(true);
   };
@@ -241,6 +263,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     profile,
     loading,
     initialized,
+    profileReady,
     signIn,
     signUp,
     signOut,
