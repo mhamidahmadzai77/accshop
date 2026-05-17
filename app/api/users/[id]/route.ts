@@ -1,19 +1,35 @@
+// app/api/users/[id]/route.ts
+
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../../lib/supabaseAdmin';
 
-type Role = 'admin' | 'shopkeeper';
-
 type UpdateUserBody = {
-  email?: string;
-  password?: string;
-  username: string;
-  full_name: string;
-  role: Role;
-  is_active: boolean;
+  username?: string;
+  full_name?: string;
+  role?: 'admin' | 'shopkeeper';
+  is_active?: boolean;
 };
 
-async function readBody(req: Request): Promise<UpdateUserBody> {
-  return (await req.json()) as UpdateUserBody;
+async function clearUserReferences(userId: string) {
+  const tasks = [
+    supabaseAdmin.from('categories').update({ created_by: null }).eq('created_by', userId),
+    supabaseAdmin.from('items').update({ created_by: null }).eq('created_by', userId),
+    supabaseAdmin.from('sales').update({ sold_by: null }).eq('sold_by', userId),
+    supabaseAdmin
+      .from('sale_change_requests')
+      .update({ requested_by: null })
+      .eq('requested_by', userId),
+    supabaseAdmin
+      .from('sale_change_requests')
+      .update({ reviewed_by: null })
+      .eq('reviewed_by', userId),
+    supabaseAdmin.from('audit_logs').update({ performed_by: null }).eq('performed_by', userId),
+  ];
+
+  for (const task of tasks) {
+    const { error } = await task;
+    if (error) throw error;
+  }
 }
 
 export async function PATCH(
@@ -22,54 +38,20 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const body = await readBody(req);
+    const body = (await req.json()) as UpdateUserBody;
 
-    const payload: {
-      email?: string;
-      password?: string;
-      user_metadata: {
-        username: string;
-        full_name: string;
-        role: Role;
-      };
-    } = {
-      user_metadata: {
-        username: body.username,
-        full_name: body.full_name,
-        role: body.role,
-      },
-    };
-
-    if (body.email && body.email.trim()) {
-      payload.email = body.email.trim();
-    }
-
-    if (body.password && body.password.trim()) {
-      payload.password = body.password.trim();
-    }
-
-    const { error: authError } = await supabaseAdmin.auth.admin.updateUserById(
-      id,
-      payload
-    );
-
-    if (authError) {
-      return NextResponse.json({ error: authError.message }, { status: 400 });
-    }
-
-    const { error: profileError } = await supabaseAdmin
+    const { error } = await supabaseAdmin
       .from('profiles')
       .update({
-        username: body.username,
-        full_name: body.full_name,
-        role: body.role,
-        is_active: body.is_active,
-        ...(body.email && body.email.trim() ? { email: body.email.trim() } : {}),
+        ...(body.username !== undefined ? { username: body.username } : {}),
+        ...(body.full_name !== undefined ? { full_name: body.full_name } : {}),
+        ...(body.role !== undefined ? { role: body.role } : {}),
+        ...(body.is_active !== undefined ? { is_active: body.is_active } : {}),
       })
       .eq('id', id);
 
-    if (profileError) {
-      return NextResponse.json({ error: profileError.message }, { status: 400 });
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
     return NextResponse.json({ ok: true });
@@ -86,10 +68,24 @@ export async function DELETE(
   try {
     const { id } = await context.params;
 
-    const { error } = await supabaseAdmin.auth.admin.deleteUser(id);
+    await clearUserReferences(id);
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+    const { error: profileError } = await supabaseAdmin
+      .from('profiles')
+      .delete()
+      .eq('id', id);
+
+    if (profileError) {
+      return NextResponse.json({ error: profileError.message }, { status: 400 });
+    }
+
+    const { error: authError } = await supabaseAdmin.auth.admin.deleteUser(id);
+
+    if (authError) {
+      return NextResponse.json(
+        { error: authError.message || 'Failed to delete auth user.' },
+        { status: 400 }
+      );
     }
 
     return NextResponse.json({ ok: true });

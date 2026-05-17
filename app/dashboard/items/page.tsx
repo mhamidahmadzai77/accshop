@@ -1,12 +1,34 @@
+// app/dashboard/items/page.tsx
+
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
-import { supabase } from '../../../lib/supabase';
 import { useAuth } from '../../../contexts/AuthContext';
 import { Item, Category } from '../../../types';
-import { Plus, Search, Edit, Trash2, Package, AlertCircle } from 'lucide-react';
+import { Plus, Search, Edit, Trash2, Package, AlertCircle, X, AlertTriangle } from 'lucide-react';
 
 const formatAFN = (value: number) => `${Number(value || 0).toLocaleString()} ؋`;
+
+type DeleteResult = {
+  ok?: boolean;
+  action?: 'deleted' | 'archived';
+  message?: string;
+  error?: string;
+  rawText?: string;
+};
+
+async function readApiResponse<T = Record<string, unknown>>(
+  response: Response
+): Promise<T & { rawText?: string }> {
+  const rawText = await response.text();
+
+  try {
+    const data = rawText ? JSON.parse(rawText) : {};
+    return { ...(data as T), rawText };
+  } catch {
+    return { rawText } as T & { rawText?: string };
+  }
+}
 
 export default function Items() {
   const [items, setItems] = useState<Item[]>([]);
@@ -15,6 +37,8 @@ export default function Items() {
   const [showModal, setShowModal] = useState(false);
   const [editingItem, setEditingItem] = useState<Item | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<Item | null>(null);
+  const [deleteLoading, setDeleteLoading] = useState(false);
   const { isAdmin } = useAuth();
 
   const [formData, setFormData] = useState({
@@ -34,13 +58,11 @@ export default function Items() {
 
   const fetchItems = async () => {
     try {
-      const { data, error } = await supabase
-        .from('items')
-        .select('*, categories(name)')
-        .order('created_at', { ascending: false });
+      const res = await fetch('/api/items', { cache: 'no-store' });
+      const data = await readApiResponse<{ items?: Item[]; error?: string }>(res);
 
-      if (error) throw error;
-      setItems(data || []);
+      if (!res.ok) throw new Error(data.error || data.rawText || 'Error fetching items');
+      setItems((data.items as Item[]) || []);
     } catch (error) {
       console.error('Error fetching items:', error);
     } finally {
@@ -50,10 +72,11 @@ export default function Items() {
 
   const fetchCategories = async () => {
     try {
-      const { data, error } = await supabase.from('categories').select('*').order('name');
+      const res = await fetch('/api/categories', { cache: 'no-store' });
+      const data = await readApiResponse<{ categories?: Category[]; error?: string }>(res);
 
-      if (error) throw error;
-      setCategories(data || []);
+      if (!res.ok) throw new Error(data.error || data.rawText || 'Error fetching categories');
+      setCategories((data.categories as Category[]) || []);
     } catch (error) {
       console.error('Error fetching categories:', error);
     }
@@ -63,35 +86,29 @@ export default function Items() {
     e.preventDefault();
 
     try {
-      if (editingItem) {
-        const { error } = await supabase
-          .from('items')
-          .update({
-            name: formData.name,
-            description: formData.description,
-            category_id: formData.category_id || null,
-            purchase_price: parseFloat(formData.purchase_price) || 0,
-            sale_price: parseFloat(formData.sale_price) || 0,
-            stock_quantity: parseInt(formData.stock_quantity) || 0,
-            is_active: formData.is_active,
-          })
-          .eq('id', editingItem.id);
+      const endpoint = editingItem ? `/api/items/${editingItem.id}` : '/api/items';
+      const method = editingItem ? 'PATCH' : 'POST';
 
-        if (error) throw error;
-      } else {
-        const { error } = await supabase.from('items').insert([
-          {
-            name: formData.name,
-            description: formData.description,
-            category_id: formData.category_id || null,
-            purchase_price: parseFloat(formData.purchase_price) || 0,
-            sale_price: parseFloat(formData.sale_price) || 0,
-            stock_quantity: parseInt(formData.stock_quantity) || 0,
-            is_active: formData.is_active,
-          },
-        ]);
+      const payload = {
+        name: formData.name,
+        description: formData.description,
+        category_id: formData.category_id || null,
+        purchase_price: parseFloat(formData.purchase_price) || 0,
+        sale_price: parseFloat(formData.sale_price) || 0,
+        stock_quantity: parseInt(formData.stock_quantity) || 0,
+        is_active: formData.is_active,
+      };
 
-        if (error) throw error;
+      const res = await fetch(endpoint, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      const data = await readApiResponse<{ error?: string; ok?: boolean; rawText?: string }>(res);
+
+      if (!res.ok) {
+        throw new Error(data.error || data.rawText || 'Error saving item');
       }
 
       setShowModal(false);
@@ -117,15 +134,39 @@ export default function Items() {
     setShowModal(true);
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this item?')) return;
+  const handleDelete = (item: Item) => {
+    setDeleteTarget(item);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+
+    setDeleteLoading(true);
 
     try {
-      const { error } = await supabase.from('items').delete().eq('id', id);
-      if (error) throw error;
+      const res = await fetch(`/api/items/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+
+      const data = await readApiResponse<DeleteResult>(res);
+
+      if (!res.ok) {
+        throw new Error(data.error || data.rawText || 'Error deleting item');
+      }
+
+      setDeleteTarget(null);
       void fetchItems();
+
+      if (data.action === 'archived') {
+        alert(data.message || 'Item was archived because it is used in sales history.');
+      } else {
+        alert(data.message || 'Item deleted successfully.');
+      }
     } catch (error) {
       console.error('Error deleting item:', error);
+      alert(error instanceof Error ? error.message : 'Error deleting item. Please try again.');
+    } finally {
+      setDeleteLoading(false);
     }
   };
 
@@ -266,7 +307,7 @@ export default function Items() {
                       Edit
                     </button>
                     <button
-                      onClick={() => handleDelete(item.id)}
+                      onClick={() => handleDelete(item)}
                       className="flex items-center justify-center rounded-lg bg-red-50 px-4 py-2 text-red-600 transition-colors hover:bg-red-100"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -399,6 +440,62 @@ export default function Items() {
                   </button>
                 </div>
               </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-gray-950/70 px-4 backdrop-blur-sm">
+          <div className="w-full max-w-xl overflow-hidden rounded-3xl border border-white/10 bg-white shadow-2xl">
+            <div className="bg-gradient-to-r from-red-600 to-rose-600 px-6 py-5 text-white">
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/15">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-2xl font-bold">Delete Item</h3>
+                  <p className="mt-1 text-sm text-red-100">
+                    This action will delete the item, or archive it if it is already used in sales.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-6">
+              <div className="rounded-2xl border border-gray-200 bg-gray-50 p-4">
+                <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">Item</p>
+                <p className="mt-1 font-semibold text-gray-900">{deleteTarget.name}</p>
+                <p className="text-sm text-gray-500">{deleteTarget.item_code}</p>
+              </div>
+
+              <div className="rounded-2xl border border-red-100 bg-red-50 p-4">
+                <p className="text-sm leading-6 text-red-800">
+                  If this item is referenced by sales history, it will be archived instead of removed
+                  to keep your records safe.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-3 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(null)}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-2xl border border-gray-300 px-6 py-3 font-semibold text-gray-700 transition hover:bg-gray-50"
+                >
+                  <X className="h-4 w-4" />
+                  Cancel
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void confirmDelete()}
+                  disabled={deleteLoading}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-red-600 to-rose-600 px-6 py-3 font-semibold text-white shadow-lg transition hover:from-red-700 hover:to-rose-700 disabled:opacity-70"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  {deleteLoading ? 'Deleting...' : 'Delete Item'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

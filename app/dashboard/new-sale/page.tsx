@@ -1,3 +1,4 @@
+// app/dashboard/new-sale/page.tsx
 'use client';
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';

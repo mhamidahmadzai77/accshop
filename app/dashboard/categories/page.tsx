@@ -1,3 +1,5 @@
+// app/dashboard/categories/page.tsx
+
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
